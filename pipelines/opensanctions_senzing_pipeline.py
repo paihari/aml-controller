@@ -8,9 +8,13 @@ import os
 import sys
 import json
 import requests
+import hashlib
 import re
+import tempfile
+from itertools import islice
 from datetime import datetime, date
 from typing import Dict, List, Optional, Any
+from postgrest.types import ReturnMethod
 from supabase import create_client, Client
 from dotenv import load_dotenv
 import sys
@@ -54,66 +58,32 @@ class OpenSanctionsSenzingPipeline:
         }
         
     def get_latest_dataset_url(self) -> str:
-        """Get the URL for the latest available OpenSanctions dataset"""
-        import requests
-        from datetime import timedelta
-        
-        # Try current date and previous few days
-        for days_back in range(5):
-            date = (datetime.now() - timedelta(days=days_back)).strftime("%Y%m%d")
-            url = f"{self.base_url}/{date}/{self.dataset_name}/{self.format}"
-            
-            # Test if URL exists
-            try:
-                response = requests.head(url, timeout=10)
-                if response.status_code == 200:
-                    self.logger.info(f"✅ Found latest dataset URL: {url}")
-                    return url
-                else:
-                    self.logger.debug(f"Dataset not available for {date} (status: {response.status_code})")
-            except Exception as e:
-                self.logger.debug(f"Dataset not available for {date}: {e}")
-        
-        # Fallback to today's URL if nothing found
-        today = datetime.now().strftime("%Y%m%d")
-        url = f"{self.base_url}/{today}/{self.dataset_name}/{self.format}"
-        self.logger.warning(f"⚠️ No recent datasets found, trying today's URL: {url}")
-        return url
-    
-    def fetch_opensanctions_data(self, url: str) -> List[Dict]:
-        """Fetch and parse OpenSanctions Senzing JSON data"""
+        """Get the URL of the current OpenSanctions dataset"""
+        return f"{self.base_url}/latest/{self.dataset_name}/{self.format}"
+
+    def fetch_to_file(self, url: str, out) -> int:
+        """Stream the dataset, writing one transformed row per line to `out`.
+
+        The dataset is ~70 MB, so it is never held in memory as a whole.
+        Returns the number of rows written.
+        """
         self.logger.info(f"🔄 Fetching OpenSanctions Senzing data from: {url}")
-        
-        try:
-            response = requests.get(url, timeout=120)
+        read = written = 0
+
+        with requests.get(url, timeout=120, stream=True) as response:
             response.raise_for_status()
-            
-            # Parse newline-delimited JSON
-            entities = []
-            for line_num, line in enumerate(response.text.strip().split('\n'), 1):
-                if line.strip():
-                    try:
-                        entity = json.loads(line)
-                        entities.append(entity)
-                        
-                        # Progress indicator
-                        if line_num % 10000 == 0:
-                            self.logger.info(f"📥 Parsed {line_num:,} entities...")
-                            
-                    except json.JSONDecodeError as e:
-                        self.logger.warning(f"⚠️ JSON decode error on line {line_num}: {e}")
-                        continue
-            
-            self.logger.info(f"✅ Successfully fetched {len(entities):,} entities")
-            return entities
-            
-        except requests.RequestException as e:
-            self.logger.error(f"❌ Failed to fetch data: {e}")
-            raise
-        except Exception as e:
-            self.logger.error(f"❌ Error processing data: {e}")
-            raise
-    
+            for line in response.iter_lines(chunk_size=65536):
+                if not line:
+                    continue
+                read += 1
+                row = self.transform_senzing_entity(json.loads(line))
+                if row:
+                    out.write(json.dumps(row) + '\n')
+                    written += 1
+
+        self.logger.info(f"✅ Fetched {read:,} entities, {written:,} usable")
+        return written
+
     def normalize_name_for_matching(self, name: str) -> str:
         """Normalize name for exact matching"""
         if not name:
@@ -142,62 +112,27 @@ class OpenSanctionsSenzingPipeline:
         return normalized
     
     def extract_names_from_senzing(self, entity: Dict) -> Dict[str, Any]:
-        """Extract names from Senzing format"""
-        names_data = entity.get('NAMES', [])
-        
+        """Extract the primary name and normalized name variations"""
         primary_name = ""
-        search_names = set()
-        
-        for name_entry in names_data:
-            name_type = name_entry.get('NAME_TYPE', '')
-            
-            # Extract name based on record type
-            if entity.get('RECORD_TYPE') == 'PERSON':
-                # Person names
-                name_full = name_entry.get('NAME_FULL', '')
-                name_first = name_entry.get('NAME_FIRST', '')
-                name_last = name_entry.get('NAME_LAST', '')
-                name_middle = name_entry.get('NAME_MIDDLE', '')
-                
-                if name_full:
-                    if name_type == 'PRIMARY' and not primary_name:
-                        primary_name = name_full
-                    search_names.add(name_full)
-                
-                # Construct full names from parts
-                if name_first and name_last:
-                    full_name = f"{name_first} {name_last}"
-                    if name_middle:
-                        full_name_with_middle = f"{name_first} {name_middle} {name_last}"
-                        search_names.add(full_name_with_middle)
-                    search_names.add(full_name)
-                    search_names.add(f"{name_last}, {name_first}")
-                    
-            else:
-                # Organization/Company names
-                name_org = name_entry.get('NAME_ORG', '')
-                if name_org:
-                    if name_type == 'PRIMARY' and not primary_name:
-                        primary_name = name_org
-                    search_names.add(name_org)
-        
-        # Clean and limit search names
-        cleaned_search_names = []
-        for name in search_names:
-            if name and len(name.strip()) > 1:
-                normalized = self.normalize_name_for_matching(name)
-                if normalized and normalized not in cleaned_search_names:
-                    cleaned_search_names.append(normalized)
-        
+        search_names = {}  # dict keeps order and removes duplicates
+
+        for feature in entity.get('FEATURES', []):
+            name = feature.get('NAME_FULL') or feature.get('NAME_ORG')
+            if not name:
+                continue
+            if feature.get('NAME_TYPE') == 'PRIMARY' and not primary_name:
+                primary_name = name
+            normalized = self.normalize_name_for_matching(name)
+            if normalized:
+                search_names[normalized] = True
+
         return {
             'primary_name': primary_name,
-            'search_names': cleaned_search_names[:20]  # Limit to 20 variations
+            'search_names': list(search_names)[:20]  # Limit to 20 variations
         }
-    
+
     def extract_identifiers_from_senzing(self, entity: Dict) -> Dict[str, Any]:
         """Extract identifiers from Senzing format"""
-        identifiers_data = entity.get('IDENTIFIERS', [])
-        
         identifiers = {
             'passport_numbers': [],
             'national_ids': [],
@@ -207,44 +142,31 @@ class OpenSanctionsSenzingPipeline:
             'vessel_imo': None,
             'aircraft_tail': None
         }
-        
-        for id_entry in identifiers_data:
-            id_type = id_entry.get('IDENTIFIER_TYPE', '').upper()
-            id_number = id_entry.get('IDENTIFIER_NUMBER', '')
-            
-            if not id_number:
-                continue
-            
-            # Map identifier types
-            if id_type in ['PASSPORT', 'PASSPORT_NUMBER']:
-                identifiers['passport_numbers'].append(id_number)
-            elif id_type in ['NATIONAL_ID', 'ID_NUMBER', 'CITIZENSHIP_ID']:
-                identifiers['national_ids'].append(id_number)
-            elif id_type in ['TAX_NUMBER', 'VAT_CODE', 'INN_CODE', 'FISCAL_CODE']:
-                identifiers['tax_numbers'].append(id_number)
-            elif id_type in ['REGISTRATION_NUMBER', 'COMPANY_NUMBER', 'INCORPORATION_NUMBER']:
-                identifiers['registration_numbers'].append(id_number)
-            elif id_type in ['CRYPTO_WALLET', 'WALLET_ADDRESS', 'BITCOIN_ADDRESS']:
-                identifiers['crypto_addresses'].append(id_number)
-            elif id_type in ['IMO_NUMBER', 'IMO'] and entity.get('RECORD_TYPE') == 'VESSEL':
-                identifiers['vessel_imo'] = id_number
-            elif id_type in ['TAIL_NUMBER', 'REGISTRATION_NUMBER'] and entity.get('RECORD_TYPE') == 'AIRCRAFT':
-                identifiers['aircraft_tail'] = id_number
-        
+
+        for feature in entity.get('FEATURES', []):
+            if feature.get('PASSPORT_NUMBER'):
+                identifiers['passport_numbers'].append(feature['PASSPORT_NUMBER'])
+            elif feature.get('TAX_ID_NUMBER'):
+                identifiers['tax_numbers'].append(feature['TAX_ID_NUMBER'])
+            elif feature.get('NATIONAL_ID_NUMBER'):
+                is_registration = feature.get('NATIONAL_ID_TYPE') == 'REGISTRATION_NUMBER'
+                key = 'registration_numbers' if is_registration else 'national_ids'
+                identifiers[key].append(feature['NATIONAL_ID_NUMBER'])
+            elif feature.get('IMO_NUMBER'):
+                identifiers['vessel_imo'] = feature['IMO_NUMBER']
+
         return identifiers
-    
+
     def extract_countries_from_senzing(self, entity: Dict) -> List[str]:
-        """Extract countries from Senzing format"""
-        countries_data = entity.get('COUNTRIES', [])
-        countries = []
-        
-        for country_entry in countries_data:
-            country_code = country_entry.get('COUNTRY_OF_ASSOCIATION', '')
-            if country_code and len(country_code) == 2:  # ISO 2-letter codes
-                countries.append(country_code.lower())
-        
-        return list(set(countries))  # Remove duplicates
-    
+        """Extract ISO 2-letter country codes from Senzing format"""
+        keys = ('NATIONALITY', 'CITIZENSHIP', 'COUNTRY_OF_ASSOCIATION', 'REGISTRATION_COUNTRY')
+        return sorted({
+            feature[key].lower()
+            for feature in entity.get('FEATURES', [])
+            for key in keys
+            if len(feature.get(key, '')) == 2
+        })
+
     def calculate_risk_level_senzing(self, entity: Dict) -> str:
         """Calculate risk level based on Senzing entity characteristics"""
         risks = entity.get('RISKS', [])
@@ -273,13 +195,20 @@ class OpenSanctionsSenzingPipeline:
         try:
             # Basic validation
             record_id = entity.get('RECORD_ID')
-            record_type = entity.get('RECORD_TYPE')
+            features = entity.get('FEATURES', [])
+            record_type = next((f['RECORD_TYPE'] for f in features if 'RECORD_TYPE' in f), None)
             
-            if not record_id or not record_type:
+            if not record_id:
+                return None
+            if len(record_id) > 100:  # entity_id column limit
+                record_id = hashlib.sha256(record_id.encode()).hexdigest()
+            
+            # Untyped records are people or companies, except securities (which have an ISIN)
+            if not record_type and any('ISIN_NUMBER' in f for f in features):
                 return None
             
             # Map record type
-            entity_type = self.record_type_mapping.get(record_type, 'unknown')
+            entity_type = self.record_type_mapping.get(record_type, 'unknown') if record_type else 'entity'
             if entity_type == 'unknown':
                 self.logger.warning(f"⚠️ Unknown record type: {record_type}")
                 return None
@@ -333,197 +262,65 @@ class OpenSanctionsSenzingPipeline:
             self.logger.error(f"❌ Error transforming entity {entity.get('RECORD_ID', 'unknown')}: {e}")
             return None
     
-    def batch_insert_entities(self, entities: List[Dict], batch_size: int = 1000) -> bool:
-        """Insert entities into Supabase in batches"""
-        self.logger.info(f"💾 Inserting {len(entities):,} entities in batches of {batch_size}")
-        
-        # Clear existing data
-        try:
-            self.logger.info("🗑️ Clearing existing sanctions data using TRUNCATE...")
-            
-            # Get current record count before clearing
-            try:
-                count_result = self.supabase.table('sanctions_entities').select('id', count='exact').limit(1).execute()
-                current_count = count_result.count or 0
-                self.logger.info(f"📊 Current records in table: {current_count:,}")
-            except Exception as count_error:
-                self.logger.warning(f"⚠️ Could not get current count: {count_error}")
-                current_count = "unknown"
-            
-            # Use TRUNCATE approach - this is much faster than DELETE for large tables
-            # TRUNCATE removes all rows and resets auto-increment counters
-            try:
-                # Method 1: Try direct TRUNCATE via SQL if available
-                import requests
-                headers = {
-                    'apikey': os.getenv('SUPABASE_ANON_KEY'),
-                    'Authorization': f'Bearer {os.getenv("SUPABASE_ANON_KEY")}',
-                    'Content-Type': 'application/json'
-                }
-                
-                # Try to use PostgREST to execute TRUNCATE
-                truncate_url = f"{os.getenv('SUPABASE_URL')}/rest/v1/rpc/truncate_table"
-                response = requests.post(truncate_url, json={'table_name': 'sanctions_entities'}, headers=headers, timeout=30)
-                
-                if response.status_code == 200:
-                    self.logger.info("✅ TRUNCATE via RPC succeeded")
-                else:
-                    raise Exception(f"RPC TRUNCATE failed: {response.status_code} - {response.text}")
-                    
-            except Exception as truncate_error:
-                self.logger.warning(f"⚠️ TRUNCATE RPC failed: {truncate_error}")
-                self.logger.info("🔄 Falling back to DELETE with chunking...")
-                
-                # Fallback: Delete in chunks using range-based approach
-                self.logger.info("🔄 Using range-based chunked deletion...")
-                deleted_total = 0
-                max_attempts = 50  # Prevent infinite loop
-                
-                for attempt in range(max_attempts):
-                    try:
-                        # Get a batch of IDs to delete (get the lowest IDs first)
-                        id_batch = self.supabase.table('sanctions_entities')\
-                            .select('id')\
-                            .order('id')\
-                            .limit(2000)\
-                            .execute()
-                        
-                        if not id_batch.data or len(id_batch.data) == 0:
-                            self.logger.info(f"✅ No more records to delete after {deleted_total:,} records")
-                            break
-                        
-                        # Extract the ID range for this batch
-                        ids_to_delete = [row['id'] for row in id_batch.data]
-                        min_id = min(ids_to_delete)
-                        max_id = max(ids_to_delete)
-                        
-                        # Delete this range
-                        delete_result = self.supabase.table('sanctions_entities')\
-                            .delete()\
-                            .gte('id', min_id)\
-                            .lte('id', max_id)\
-                            .execute()
-                        
-                        chunk_deleted = len(delete_result.data) if delete_result.data else len(ids_to_delete)
-                        deleted_total += chunk_deleted
-                        self.logger.info(f"🗑️ Deleted chunk {attempt + 1}: {chunk_deleted:,} records (IDs {min_id}-{max_id}, total: {deleted_total:,})")
-                        
-                        # Small delay to prevent overwhelming database
-                        time.sleep(0.2)
-                        
-                    except Exception as chunk_error:
-                        if "timeout" in str(chunk_error).lower() and attempt < max_attempts - 1:
-                            self.logger.warning(f"⚠️ Chunk {attempt + 1} timed out, continuing...")
-                            time.sleep(1)  # Longer delay on timeout
-                            continue
-                        else:
-                            self.logger.error(f"❌ Chunk deletion failed: {chunk_error}")
-                            raise chunk_error
-                
-                self.logger.info(f"✅ Chunked deletion completed: {deleted_total:,} records removed")
-            
-            # Verify table is empty
-            try:
-                verify_result = self.supabase.table('sanctions_entities').select('id', count='exact').limit(1).execute()
-                remaining_count = verify_result.count or 0
-                
-                if remaining_count == 0:
-                    self.logger.info("✅ Table successfully cleared - 0 records remaining")
-                else:
-                    self.logger.warning(f"⚠️ Table not fully cleared - {remaining_count:,} records still remain")
-                    
-            except Exception as verify_error:
-                self.logger.warning(f"⚠️ Could not verify table clearing: {verify_error}")
-                
-        except Exception as e:
-            self.logger.error(f"❌ Critical error during data clearing: {e}")
-            raise Exception(f"Failed to clear existing data: {e}. Cannot proceed with insertion.")
-        
-        # Insert in batches
-        total_inserted = 0
-        
-        for i in range(0, len(entities), batch_size):
-            batch = entities[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
-            
-            try:
-                self.logger.info(f"📤 Inserting batch {batch_num}: {len(batch)} entities")
-                
-                result = self.supabase.table('sanctions_entities').insert(batch).execute()
-                
-                if result.data:
-                    total_inserted += len(result.data)
-                    self.logger.info(f"✅ Batch {batch_num} inserted successfully")
-                else:
-                    self.logger.error(f"❌ Batch {batch_num} failed: no data returned")
-                
-                # Progress update
-                if batch_num % 10 == 0:
-                    self.logger.info(f"📊 Progress: {total_inserted:,}/{len(entities):,} entities inserted")
-                    
-            except Exception as e:
-                self.logger.error(f"❌ Batch {batch_num} failed: {e}")
-                return False
-        
-        self.logger.info(f"🎉 Successfully inserted {total_inserted:,} entities")
-        return total_inserted == len(entities)
-    
+    def count_existing(self) -> int:
+        """Number of entities currently in the database"""
+        result = self.supabase.table('sanctions_entities').select('id', count='exact').limit(1).execute()
+        return result.count or 0
+
+    def upsert_from_file(self, rows, batch_size: int = 500) -> set:
+        """Insert or update every row in the file. Returns the entity IDs that were saved."""
+        saved = set()
+        while True:
+            batch = [json.loads(line) for line in islice(rows, batch_size)]
+            if not batch:
+                return saved
+            self.supabase.table('sanctions_entities').upsert(
+                batch, on_conflict='entity_id', returning=ReturnMethod.minimal
+            ).execute()
+            saved.update(row['entity_id'] for row in batch)
+            if len(saved) % 10000 == 0:
+                self.logger.info(f"📊 Saved {len(saved):,} entities")
+
+    def delete_stale(self, current_ids: set) -> int:
+        """Delete entities that are no longer in the dataset"""
+        stale, last_id = [], 0
+        while True:
+            page = self.supabase.table('sanctions_entities').select('id,entity_id')\
+                .gt('id', last_id).order('id').limit(1000).execute().data
+            if not page:
+                break
+            stale.extend(row['id'] for row in page if row['entity_id'] not in current_ids)
+            last_id = page[-1]['id']
+
+        for i in range(0, len(stale), 200):
+            self.supabase.table('sanctions_entities').delete(returning=ReturnMethod.minimal)\
+                .in_('id', stale[i:i + 200]).execute()
+        return len(stale)
+
     def run_pipeline(self) -> bool:
-        """Run the complete OpenSanctions Senzing ingestion pipeline"""
+        """Refresh the sanctions list.
+
+        Old entries are only deleted after all new ones are saved, so a failure
+        at any point leaves a usable list in place.
+        """
         self.logger.info("🚀 Starting OpenSanctions Senzing AML Pipeline")
         
         try:
-            # Step 1: Get latest dataset URL
-            dataset_url = self.get_latest_dataset_url()
-            
-            # Step 2: Fetch data
-            raw_entities = self.fetch_opensanctions_data(dataset_url)
-            
-            # Step 3: Transform entities
-            self.logger.info("🔄 Transforming Senzing entities to AML schema...")
-            transformed_entities = []
-            
-            for i, entity in enumerate(raw_entities, 1):
-                transformed = self.transform_senzing_entity(entity)
-                if transformed:
-                    transformed_entities.append(transformed)
+            with tempfile.TemporaryFile('w+', encoding='utf-8') as rows:
+                new_count = self.fetch_to_file(self.get_latest_dataset_url(), rows)
                 
-                # Progress indicator
-                if i % 5000 == 0:
-                    self.logger.info(f"🔄 Transformed {i:,}/{len(raw_entities):,} entities...")
+                # A sudden drop means the download or its format is broken
+                existing = self.count_existing()
+                if new_count == 0 or new_count < existing * 0.5:
+                    self.logger.error(f"❌ Only {new_count:,} usable entities (currently {existing:,}); keeping existing data")
+                    return False
+                
+                rows.seek(0)
+                saved_ids = self.upsert_from_file(rows)
             
-            self.logger.info(f"✅ Transformed {len(transformed_entities):,} entities successfully")
-            
-            # Step 4: Insert into database
-            success = self.batch_insert_entities(transformed_entities)
-            
-            if success:
-                self.logger.info("🎉 OpenSanctions Senzing AML Pipeline completed successfully!")
-                
-                # Summary statistics
-                entity_types = {}
-                risk_levels = {}
-                
-                for entity in transformed_entities:
-                    entity_type = entity['entity_type']
-                    risk_level = entity['risk_level']
-                    
-                    entity_types[entity_type] = entity_types.get(entity_type, 0) + 1
-                    risk_levels[risk_level] = risk_levels.get(risk_level, 0) + 1
-                
-                self.logger.info("📊 Summary Statistics:")
-                self.logger.info(f"   Total entities: {len(transformed_entities):,}")
-                self.logger.info("   Entity types:")
-                for etype, count in sorted(entity_types.items()):
-                    self.logger.info(f"     {etype}: {count:,}")
-                self.logger.info("   Risk levels:")
-                for risk, count in sorted(risk_levels.items()):
-                    self.logger.info(f"     {risk}: {count:,}")
-                
-                return True
-            else:
-                self.logger.error("❌ Pipeline failed during data insertion")
-                return False
+            removed = self.delete_stale(saved_ids)
+            self.logger.info(f"🎉 Sanctions refresh complete: {len(saved_ids):,} saved, {removed:,} outdated removed")
+            return True
                 
         except Exception as e:
             self.logger.error(f"❌ Pipeline failed: {e}")
